@@ -24,7 +24,9 @@ pub fn run() {
             get_offline_update_status,
             reboot_to_offline_update,
             reboot_to_system_upgrade,
-            cancel_offline_update
+            cancel_offline_update,
+            get_easter_egg_mode,
+            set_easter_egg_mode
         ])
         .setup(|_app| {
             log::info!("BlazeHouse Linux Kontrol Merkezi başlatıldı.");

@@ -444,32 +444,41 @@ fn validate_target_releasever(target_ver: &str) -> Result<String, String> {
     }
 }
 
-fn run_blazeos_update_helper(action: &str) -> Result<Vec<String>, String> {
-    if !matches!(action, "reboot" | "cancel" | "system-upgrade-reboot") {
-        return Err("Geçersiz BlazeOS güncelleme işlemi".to_string());
-    }
-    let helper = "/usr/libexec/blazeos-update";
-    if !std::path::Path::new(helper).is_file() {
+const BLAZEOS_UPDATE_HELPER: &str = "/usr/libexec/blazeos-update";
+const EASTER_EGGS_CONF_PATH: &str = "/etc/blazeos/easter-eggs.conf";
+
+fn exec_blazeos_update_pkexec(args: &[&str], err_prefix: &str) -> Result<Vec<String>, String> {
+    if !std::path::Path::new(BLAZEOS_UPDATE_HELPER).is_file() {
         return Err(format!(
-            "BlazeOS çevrimdışı güncelleme yardımcısı eksik ({helper}). Sistem paketini onarın."
+            "BlazeOS çevrimdışı güncelleme yardımcısı eksik ({BLAZEOS_UPDATE_HELPER}). Sistem paketini onarın."
         ));
     }
     ensure_policykit_available()?;
     let output = Command::new("pkexec")
-        .arg(helper)
-        .arg(action)
+        .arg(BLAZEOS_UPDATE_HELPER)
+        .args(args)
         .output()
         .map_err(|e| format!("Yetkilendirme penceresi başlatılamadı: {e}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "Güncelleme işlemi başarısız: {}",
-            output_text(&output)
-        ));
+        let detail = output_text(&output);
+        let suffix = if detail.is_empty() {
+            format!("çıkış kodu: {:?}", output.status.code())
+        } else {
+            detail
+        };
+        return Err(format!("{err_prefix}: {suffix}"));
     }
-    let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::to_string)
-        .collect();
+        .collect())
+}
+
+fn run_blazeos_update_helper(action: &str) -> Result<Vec<String>, String> {
+    if !matches!(action, "reboot" | "cancel" | "system-upgrade-reboot") {
+        return Err("Geçersiz BlazeOS güncelleme işlemi".to_string());
+    }
+    let mut lines = exec_blazeos_update_pkexec(&[action], "Güncelleme işlemi başarısız")?;
     if lines.is_empty() {
         lines.push(match action {
             "reboot" => "Çevrimdışı güncelleme için yeniden başlatılıyor.",
@@ -522,10 +531,9 @@ async fn run_blazeos_update_stream(
     ready_label: &str,
     ready_pkg: &str,
 ) -> Result<Vec<String>, String> {
-    let helper = "/usr/libexec/blazeos-update";
-    if !std::path::Path::new(helper).is_file() {
+    if !std::path::Path::new(BLAZEOS_UPDATE_HELPER).is_file() {
         return Err(format!(
-            "BlazeOS çevrimdışı güncelleme yardımcısı eksik ({helper}). Sistem paketini onarın."
+            "BlazeOS çevrimdışı güncelleme yardımcısı eksik ({BLAZEOS_UPDATE_HELPER}). Sistem paketini onarın."
         ));
     }
     tauri::async_runtime::spawn_blocking(ensure_policykit_available)
@@ -546,7 +554,7 @@ async fn run_blazeos_update_stream(
     let _ = app.emit("offline-update-progress", &initial);
 
     let mut cmd = tokio::process::Command::new("pkexec");
-    cmd.arg(helper);
+    cmd.arg(BLAZEOS_UPDATE_HELPER);
     for arg in &helper_args {
         cmd.arg(arg);
     }
@@ -688,6 +696,78 @@ pub async fn reboot_to_system_upgrade() -> Result<Vec<String>, String> {
 #[tauri::command]
 pub async fn cancel_offline_update() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(|| run_blazeos_update_helper("cancel"))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Parses `nyan_update` from INI config content, falling back to `"auto"`.
+pub fn parse_easter_egg_mode(content: &str) -> String {
+    let mut in_target_section = true;
+    let mut mode = "auto";
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_target_section = section == "easter-eggs";
+            continue;
+        }
+        if !in_target_section {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "nyan_update" {
+                mode = match val.trim() {
+                    "always" => "always",
+                    "off" => "off",
+                    _ => "auto",
+                };
+            }
+        }
+    }
+    mode.to_string()
+}
+
+/// Validates an easter-egg mode strictly against `"auto"`, `"always"`, and `"off"`.
+pub fn validate_easter_egg_mode(mode: &str) -> Result<&str, String> {
+    match mode {
+        "auto" => Ok("auto"),
+        "always" => Ok("always"),
+        "off" => Ok("off"),
+        _ => Err("Geçersiz easter-egg modu (auto, always veya off olmalı).".to_string()),
+    }
+}
+
+fn read_easter_egg_mode_from_path(path: &std::path::Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(content) => parse_easter_egg_mode(&content),
+        Err(_) => "auto".to_string(),
+    }
+}
+
+fn set_easter_egg_mode_blocking(mode: &str) -> Result<String, String> {
+    let valid_mode = validate_easter_egg_mode(mode)?;
+    exec_blazeos_update_pkexec(
+        &["easter-egg-set", valid_mode],
+        "Easter egg modu ayarlanamadı",
+    )?;
+    Ok(valid_mode.to_string())
+}
+
+#[tauri::command]
+pub async fn get_easter_egg_mode() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        read_easter_egg_mode_from_path(std::path::Path::new(EASTER_EGGS_CONF_PATH))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_easter_egg_mode(mode: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || set_easter_egg_mode_blocking(&mode))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -899,5 +979,99 @@ mod tests {
         assert!(validate_target_releasever("").is_err());
         assert!(validate_target_releasever("46; rm -rf /").is_err());
         assert!(validate_target_releasever("fc46").is_err());
+    }
+}
+
+#[cfg(test)]
+mod easter_egg_tests {
+    use super::*;
+
+    #[test]
+    fn parse_defaults_to_auto_on_empty_missing_or_corrupt_content() {
+        assert_eq!(parse_easter_egg_mode(""), "auto");
+        assert_eq!(
+            parse_easter_egg_mode("# comment\n[easter-eggs]\nchance_percent=20\n"),
+            "auto"
+        );
+        assert_eq!(
+            parse_easter_egg_mode("[easter-eggs]\nnyan_update=bogus\n"),
+            "auto"
+        );
+        assert_eq!(
+            parse_easter_egg_mode("[easter-eggs]\nnyan_update=ALWAYS\n"),
+            "auto"
+        );
+        assert_eq!(
+            parse_easter_egg_mode("[other]\nnyan_update=always\n"),
+            "auto"
+        );
+        assert_eq!(parse_easter_egg_mode("nyan_update=\n"), "auto");
+    }
+
+    #[test]
+    fn parse_extracts_valid_modes_across_ini_layouts() {
+        assert_eq!(
+            parse_easter_egg_mode("[easter-eggs]\nnyan_update=always\nchance_percent=20\n"),
+            "always"
+        );
+        assert_eq!(
+            parse_easter_egg_mode("[easter-eggs]\r\n  nyan_update = off \r\nchance_percent=20\r\n"),
+            "off"
+        );
+        assert_eq!(
+            parse_easter_egg_mode("[easter-eggs]\nnyan_update=auto\n"),
+            "auto"
+        );
+        assert_eq!(
+            parse_easter_egg_mode("[other]\nfoo=bar\n[easter-eggs]\n# ignore\nnyan_update=off\n"),
+            "off"
+        );
+        assert_eq!(parse_easter_egg_mode("nyan_update=always\n"), "always");
+    }
+
+    #[test]
+    fn read_from_path_falls_back_to_auto_when_missing_or_invalid_utf8() {
+        let missing = std::env::temp_dir().join("blazehouse_nonexistent_easter_eggs_test.conf");
+        assert_eq!(read_easter_egg_mode_from_path(&missing), "auto");
+
+        let unique = std::env::temp_dir().join(format!(
+            "blazehouse_easter_eggs_test_{}.conf",
+            std::process::id()
+        ));
+        std::fs::write(&unique, "[easter-eggs]\nnyan_update=always\nchance_percent=20\n")
+            .expect("write valid temp conf");
+        assert_eq!(read_easter_egg_mode_from_path(&unique), "always");
+
+        std::fs::write(&unique, &[0xff, 0xfe, 0x00, 0x01]).expect("write invalid utf8");
+        assert_eq!(read_easter_egg_mode_from_path(&unique), "auto");
+
+        let _ = std::fs::remove_file(&unique);
+    }
+
+    #[test]
+    fn validate_accepts_only_valid_modes_and_rejects_injection() {
+        assert_eq!(validate_easter_egg_mode("auto").as_deref(), Ok("auto"));
+        assert_eq!(validate_easter_egg_mode("always").as_deref(), Ok("always"));
+        assert_eq!(validate_easter_egg_mode("off").as_deref(), Ok("off"));
+
+        for bad in [
+            "",
+            "on",
+            "AUTO",
+            " always ",
+            "always; rm -rf /",
+            "off && id",
+            "always\nrm -rf /",
+            "../etc/passwd",
+        ] {
+            assert!(
+                validate_easter_egg_mode(bad).is_err(),
+                "expected invalid mode error for {bad:?}"
+            );
+            assert!(
+                set_easter_egg_mode_blocking(bad).is_err(),
+                "expected blocking setter rejection for {bad:?}"
+            );
+        }
     }
 }

@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, RefreshCw, Download, RotateCcw, ShieldCheck, X, Terminal, Loader2, GitBranch, ArrowUpCircle } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Download, RotateCcw, ShieldCheck, X, Terminal, Loader2, GitBranch, ArrowUpCircle, Check } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { PackageUpdate, UpdateChannelInfo } from '../types';
 import {
   cancelOfflineUpdate,
+  EasterEggMode,
   executePrivilegedCommand,
   fetchSystemUpdates,
+  getEasterEggMode,
   getOfflineUpdateStatus,
   getUpdateChannel,
   OfflineUpdateProgress,
@@ -13,6 +15,7 @@ import {
   prepareSystemUpgrade,
   rebootToOfflineUpdate,
   rebootToSystemUpgrade,
+  setEasterEggMode,
   subscribeOfflineUpdateProgress,
 } from '../services/tauriBridge';
 import { M3Card } from '../components/m3/M3Card';
@@ -20,6 +23,22 @@ import { M3Card } from '../components/m3/M3Card';
 type Props = {
   onBack: () => void;
   onOpenTerminalAction: (title: string, cmd: string, logs: string[]) => void;
+};
+
+const NYAN_UNLOCK_STORAGE_KEY = 'blazehouse_nyan_unlocked';
+const NYAN_CLICK_RESET_MS = 4000;
+const EASTER_EGG_MODE_OPTIONS: { mode: EasterEggMode; label: string }[] = [
+  { mode: 'auto', label: 'Otomatik (%20 Şans)' },
+  { mode: 'always', label: 'Her Zaman Açık' },
+  { mode: 'off', label: "Kapalı (Yalnızca 'nyan' tuşu)" },
+];
+
+const readStoredNyanUnlock = (): boolean => {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(NYAN_UNLOCK_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
 };
 
 export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
@@ -35,7 +54,21 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
   const [liveLines, setLiveLines] = useState<string[]>([]);
   const [lastLogs, setLastLogs] = useState<string[]>([]);
   const [error, setError] = useState('');
+  const [nyanUnlocked, setNyanUnlocked] = useState<boolean>(readStoredNyanUnlock);
+  const [easterEggClicks, setEasterEggClicks] = useState(0);
+  const [easterEggModeState, setEasterEggModeState] = useState<EasterEggMode>('auto');
+  const [easterEggLoading, setEasterEggLoading] = useState(false);
+  const [easterEggSaving, setEasterEggSaving] = useState<EasterEggMode | null>(null);
+  const [easterEggError, setEasterEggError] = useState('');
   const logBoxRef = useRef<HTMLDivElement>(null);
+  const clickResetTimerRef = useRef<number | null>(null);
+
+  const clearClickResetTimer = () => {
+    if (clickResetTimerRef.current !== null) {
+      window.clearTimeout(clickResetTimerRef.current);
+      clickResetTimerRef.current = null;
+    }
+  };
 
   const syncOfflineStatus = async () => {
     if (distro !== 'fedora') return;
@@ -46,6 +79,22 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
       setUpgradeStaged((st.stateSummary || '').includes('ana sürüm yükseltmesi'));
     } catch {
       // ignore read-only status probe error
+    }
+  };
+
+  const syncEasterEggMode = async () => {
+    if (distro !== 'fedora') return;
+    setEasterEggLoading(true);
+    try {
+      const mode = await getEasterEggMode();
+      setEasterEggModeState(mode);
+      if (mode !== 'auto') {
+        setNyanUnlocked(true);
+      }
+    } catch {
+      // ignore read-only config probe error
+    } finally {
+      setEasterEggLoading(false);
     }
   };
 
@@ -69,11 +118,61 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
   };
 
   useEffect(() => {
-    const onRefreshed = () => { void check(true); };
+    const onRefreshed = () => {
+      void check(true);
+      void syncEasterEggMode();
+    };
     void check();
+    if (distro === 'fedora') {
+      if (readStoredNyanUnlock()) {
+        setNyanUnlocked(true);
+      }
+      void syncEasterEggMode();
+    } else {
+      clearClickResetTimer();
+      setEasterEggClicks(0);
+    }
     window.addEventListener('blazehouse:data-refreshed', onRefreshed);
-    return () => window.removeEventListener('blazehouse:data-refreshed', onRefreshed);
+    return () => {
+      window.removeEventListener('blazehouse:data-refreshed', onRefreshed);
+      clearClickResetTimer();
+    };
   }, [distro]);
+
+  const handleHeadingClick = () => {
+    if (distro !== 'fedora' || nyanUnlocked) return;
+    clearClickResetTimer();
+    const nextCount = easterEggClicks + 1;
+    if (nextCount >= 7) {
+      setEasterEggClicks(0);
+      setNyanUnlocked(true);
+      try {
+        localStorage.setItem(NYAN_UNLOCK_STORAGE_KEY, '1');
+      } catch {
+        // ignore storage write errors
+      }
+      return;
+    }
+    setEasterEggClicks(nextCount);
+    clickResetTimerRef.current = window.setTimeout(() => {
+      setEasterEggClicks(0);
+      clickResetTimerRef.current = null;
+    }, NYAN_CLICK_RESET_MS);
+  };
+
+  const handleSelectEasterEggMode = async (nextMode: EasterEggMode) => {
+    if (distro !== 'fedora' || easterEggLoading || easterEggSaving !== null) return;
+    setEasterEggSaving(nextMode);
+    setEasterEggError('');
+    try {
+      const updated = await setEasterEggMode(nextMode);
+      setEasterEggModeState(updated);
+    } catch (e) {
+      setEasterEggError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEasterEggSaving(null);
+    }
+  };
 
   useEffect(() => {
     if (logBoxRef.current) {
@@ -212,8 +311,18 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
     <div className="page-heading">
       <div>
         <button className="text-button" onClick={onBack}><ArrowLeft size={16} /> Genel bakış</button>
-        <h1>Güncellemeler</h1>
+        <h1
+          onClick={handleHeadingClick}
+          style={distro === 'fedora' ? { cursor: 'default', userSelect: 'none' } : undefined}
+        >
+          Güncellemeler
+        </h1>
         <p>{distro === 'fedora' ? 'Fedora ve BlazeOS güncellemeleri güvenli çevrimdışı kurulumla uygulanır.' : `${distro === 'arch' ? 'Pacman' : 'APT'} tarafından bildirilen paket sürümleri.`}</p>
+        {distro === 'fedora' && !nyanUnlocked && easterEggClicks >= 5 && easterEggClicks < 7 && (
+          <p className="support-text" style={{ marginTop: 4, color: colors.primary }}>
+            Gizli ayarı açmak için {7 - easterEggClicks} tık kaldı…
+          </p>
+        )}
       </div>
       <button className="tonal-button" disabled={busy} onClick={() => check(true)}><RefreshCw size={16} /> Yenile</button>
     </div>
@@ -367,6 +476,77 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
         {updates.length > 0 && !prepared && <button className="primary-button" disabled={busy} onClick={apply}><Download size={16} /> {distro === 'fedora' ? 'İndir ve hazırla' : 'Güncellemeleri uygula'}</button>}
       </div>
     </M3Card>}
+
+    {distro === 'fedora' && nyanUnlocked && (
+      <M3Card>
+        <div className="setting-row">
+          <div>
+            <h2>Blaze the Cat Güncelleme Modu</h2>
+            <p className="support-text">
+              Çevrimdışı güncelleme ekranındaki gizli Nyan Cat animasyonunun varsayılan davranışını belirler.
+            </p>
+          </div>
+          <span
+            className="status-chip"
+            style={{
+              backgroundColor: easterEggModeState !== 'auto' ? colors.primaryContainer : colors.surfaceContainerHighest,
+              color: easterEggModeState !== 'auto' ? colors.onPrimaryContainer : undefined,
+            }}
+          >
+            {easterEggLoading
+              ? 'Okunuyor…'
+              : easterEggSaving !== null
+                ? 'Kaydediliyor…'
+                : easterEggModeState === 'always'
+                  ? 'Her Zaman Açık'
+                  : easterEggModeState === 'off'
+                    ? 'Kapalı'
+                    : 'Otomatik (%20)'}
+          </span>
+        </div>
+
+        {easterEggLoading ? (
+          <p className="support-text" style={{ marginTop: 12, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Loader2 size={15} className="animate-spin" style={{ color: colors.primary }} />
+            Mevcut ayar okunuyor…
+          </p>
+        ) : (
+          <div className="setting-actions">
+            {EASTER_EGG_MODE_OPTIONS.map(({ mode, label }) => {
+              const active = easterEggModeState === mode;
+              const savingThis = easterEggSaving === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  className={active ? 'primary-button' : 'tonal-button'}
+                  aria-pressed={active}
+                  disabled={easterEggSaving !== null}
+                  onClick={() => void handleSelectEasterEggMode(mode)}
+                >
+                  {savingThis ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : active ? (
+                    <Check size={16} />
+                  ) : null}
+                  {savingThis ? 'Kaydediliyor…' : label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {easterEggError && (
+          <p role="alert" className="status-note" style={{ marginTop: 12 }}>
+            {easterEggError}
+          </p>
+        )}
+
+        <p className="support-text" style={{ marginTop: 12 }}>
+          Kısayollar: Güncelleme ekranında klavyeden &quot;nyan&quot; yazarak animasyonu açıp kapatabilir, F2 ile tema değiştirebilir (C: Mavi Uzay, B: Mavi Şerit, A: Siyah Uzay) ve F3 ile sesi açıp kapatabilirsiniz.
+        </p>
+      </M3Card>
+    )}
 
     {updates?.map(pkg => <M3Card key={pkg.id}>
       <div className="setting-row"><h2>{pkg.name}</h2><span className="status-chip">{pkg.source}</span></div>

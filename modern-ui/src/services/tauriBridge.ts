@@ -343,3 +343,35 @@ export const rebootToSystemUpgrade = async (): Promise<string[]> => {
   if (invoke) return await invoke<string[]>('reboot_to_system_upgrade');
   return desktopOnly();
 };
+
+export type EasterEggMode = 'auto' | 'always' | 'off';
+
+const normalizeEasterEggMode = (raw: unknown): EasterEggMode => {
+  return raw === 'always' || raw === 'off' ? raw : 'auto';
+};
+
+export const getEasterEggMode = async (): Promise<EasterEggMode> => {
+  if (!isTauri()) return 'auto';
+  try {
+    const invoke = await getTauriInvoke();
+    if (invoke) {
+      const mode = await invoke<string>('get_easter_egg_mode');
+      return normalizeEasterEggMode(mode);
+    }
+  } catch (err) {
+    console.warn('Tauri get_easter_egg_mode failed:', err);
+  }
+  return 'auto';
+};
+
+export const setEasterEggMode = async (mode: EasterEggMode): Promise<EasterEggMode> => {
+  if (mode !== 'auto' && mode !== 'always' && mode !== 'off') {
+    throw new Error('Geçersiz easter-egg modu.');
+  }
+  const invoke = await getTauriInvoke();
+  if (invoke) {
+    const updated = await invoke<string>('set_easter_egg_mode', { mode });
+    return normalizeEasterEggMode(updated);
+  }
+  return desktopOnly();
+};
