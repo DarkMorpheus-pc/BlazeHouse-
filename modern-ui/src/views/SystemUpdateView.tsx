@@ -62,11 +62,28 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
   const [easterEggError, setEasterEggError] = useState('');
   const logBoxRef = useRef<HTMLDivElement>(null);
   const clickResetTimerRef = useRef<number | null>(null);
+  const taskActiveRef = useRef<boolean>(false);
 
   const clearClickResetTimer = () => {
     if (clickResetTimerRef.current !== null) {
       window.clearTimeout(clickResetTimerRef.current);
       clickResetTimerRef.current = null;
+    }
+  };
+
+  const applyProgressEvent = (ev: OfflineUpdateProgress) => {
+    setProgress((prev) => {
+      if (prev && !ev.done && ev.percent < prev.percent && ev.phase === prev.phase) {
+        return { ...ev, percent: prev.percent };
+      }
+      return ev;
+    });
+    if (ev.line) {
+      setLiveLines((prev) => {
+        if (prev[prev.length - 1] === ev.line) return prev;
+        const next = [...prev, ev.line];
+        return next.length > 120 ? next.slice(next.length - 120) : next;
+      });
     }
   };
 
@@ -77,6 +94,29 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
       setPrepared(st.prepared);
       setPreparedSummary(st.stateSummary || '');
       setUpgradeStaged((st.stateSummary || '').includes('ana sürüm yükseltmesi'));
+      if (st.running) {
+        setPreparing(true);
+        if (st.progress) {
+          setProgress((prev) => {
+            if (!prev || st.progress!.percent >= prev.percent || st.progress!.phase !== prev.phase || st.progress!.done) {
+              return st.progress!;
+            }
+            return prev;
+          });
+        }
+        if (st.recentLines && st.recentLines.length > 0) {
+          setLiveLines((prev) =>
+            st.recentLines!.length >= prev.length ? st.recentLines!.slice(-120) : prev
+          );
+        }
+      } else if (!taskActiveRef.current) {
+        setPreparing(false);
+        if (st.prepared && st.progress) {
+          setProgress(st.progress);
+        } else if (!st.prepared && st.lastError) {
+          setError(st.lastError);
+        }
+      }
     } catch {
       // ignore read-only status probe error
     }
@@ -101,14 +141,17 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
   const check = async (force = false) => {
     setBusy(true);
     setError('');
+    // Decouple fast GitHub channel + local offline status from DNF5 repo scan so
+    // the channel card and staged update banner appear immediately (<0.5s).
+    void syncOfflineStatus();
+    void getUpdateChannel(distro, force)
+      .then((ch) => setChannelInfo(ch))
+      .catch(() => {
+        // Channel failure is non-fatal when local package manager succeeds
+      });
     try {
-      const [list, ch] = await Promise.all([
-        fetchSystemUpdates(distro, force),
-        getUpdateChannel(distro),
-        syncOfflineStatus(),
-      ]);
+      const list = await fetchSystemUpdates(distro, force);
       setUpdates(list);
-      setChannelInfo(ch);
     } catch (e) {
       setError(String(e));
       setUpdates(null);
@@ -180,12 +223,96 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
     }
   }, [liveLines.length]);
 
+  // Safety heartbeat while preparing: prevents UI from ever staying frozen at 46%/94%
+  // if WebKitGTK drops an IPC event or the user switched away and returned mid-download.
+  useEffect(() => {
+    if (!preparing || distro !== 'fedora') return;
+    let active = true;
+    let reattachUnlisten: (() => void) | null = null;
+
+    if (!taskActiveRef.current) {
+      void subscribeOfflineUpdateProgress((ev) => {
+        if (!active) return;
+        applyProgressEvent(ev);
+        if (ev.done) {
+          setPreparing(false);
+          setBusy(false);
+          if (ev.phase === 'ready') {
+            setPrepared(true);
+          } else if (ev.error) {
+            setError(ev.error);
+          }
+          void syncOfflineStatus();
+        }
+      }).then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          reattachUnlisten = fn;
+        }
+      });
+    }
+
+    const timer = window.setInterval(() => {
+      void getOfflineUpdateStatus()
+        .then((st) => {
+          if (!active) return;
+          if (st.running) {
+            if (st.progress) {
+              setProgress((prev) => {
+                if (
+                  !prev ||
+                  st.progress!.percent > prev.percent ||
+                  st.progress!.phase !== prev.phase ||
+                  st.progress!.current > prev.current
+                ) {
+                  return st.progress!;
+                }
+                return prev;
+              });
+            }
+            if (st.recentLines && st.recentLines.length > 0) {
+              setLiveLines((prev) => {
+                const lastBackend = st.recentLines![st.recentLines!.length - 1];
+                if (prev[prev.length - 1] !== lastBackend) {
+                  return st.recentLines!.slice(-120);
+                }
+                return prev;
+              });
+            }
+          } else {
+            setPrepared(st.prepared);
+            setPreparedSummary(st.stateSummary || '');
+            setUpgradeStaged((st.stateSummary || '').includes('ana sürüm yükseltmesi'));
+            if (st.prepared) {
+              setPreparing(false);
+              setBusy(false);
+            } else if (!taskActiveRef.current) {
+              setPreparing(false);
+              setBusy(false);
+              if (st.lastError) setError(st.lastError);
+            }
+          }
+        })
+        .catch(() => {
+          // ignore transient poll error
+        });
+    }, 2500);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      if (reattachUnlisten) reattachUnlisten();
+    };
+  }, [preparing, distro]);
+
   const runFedoraOfflineTask = async (
     initialLabel: string,
     summaryWhenDone: string,
     runner: () => Promise<string[]>,
     isMajor = false
   ) => {
+    taskActiveRef.current = true;
     setBusy(true);
     setError('');
     setPreparing(true);
@@ -203,14 +330,7 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
     let unlisten: (() => void) | null = null;
     try {
       unlisten = await subscribeOfflineUpdateProgress((ev) => {
-        setProgress(ev);
-        if (ev.line) {
-          setLiveLines((prev) => {
-            if (prev[prev.length - 1] === ev.line) return prev;
-            const next = [...prev, ev.line];
-            return next.length > 120 ? next.slice(next.length - 120) : next;
-          });
-        }
+        applyProgressEvent(ev);
       });
       const logs = await runner();
       setLastLogs(logs);
@@ -220,6 +340,7 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
     } catch (e) {
       setError(String(e));
     } finally {
+      taskActiveRef.current = false;
       if (unlisten) unlisten();
       setPreparing(false);
       setBusy(false);
@@ -369,7 +490,13 @@ export function SystemUpdateView({ onBack, onOpenTerminalAction }: Props) {
     </M3Card>}
 
     {error && <p role="alert" className="status-note">{error}</p>}
-    {busy && !preparing && <p role="status">Depolar ve güncelleme durumu denetleniyor…</p>}
+    {busy && !preparing && (
+      <p role="status">
+        {channelInfo
+          ? 'BlazeOS kanalı kontrol edildi; paket depoları taranıyor…'
+          : 'Depolar ve güncelleme durumu denetleniyor…'}
+      </p>
+    )}
 
     {preparing && progress && <M3Card>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>

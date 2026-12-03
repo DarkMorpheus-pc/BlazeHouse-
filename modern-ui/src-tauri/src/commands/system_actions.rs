@@ -1,5 +1,47 @@
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::Emitter;
+
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(140);
+const POST_EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(300);
+const MAX_RECENT_LINES: usize = 120;
+
+#[derive(Debug, Default)]
+struct ActiveOfflineJob {
+    running: bool,
+    progress: Option<OfflineUpdateProgress>,
+    recent_lines: Vec<String>,
+    last_error: Option<String>,
+}
+
+static ACTIVE_OFFLINE_JOB: OnceLock<Mutex<ActiveOfflineJob>> = OnceLock::new();
+
+fn active_offline_job() -> &'static Mutex<ActiveOfflineJob> {
+    ACTIVE_OFFLINE_JOB.get_or_init(|| Mutex::new(ActiveOfflineJob::default()))
+}
+
+struct OfflineJobGuard;
+
+impl Drop for OfflineJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut job) = active_offline_job().lock() {
+            job.running = false;
+        }
+    }
+}
+
+fn record_job_progress(ev: &OfflineUpdateProgress, include_line: bool) {
+    if let Ok(mut job) = active_offline_job().lock() {
+        job.progress = Some(ev.clone());
+        if include_line && !ev.line.is_empty() && job.recent_lines.last().map(|s| s.as_str()) != Some(ev.line.as_str()) {
+            if job.recent_lines.len() >= MAX_RECENT_LINES {
+                job.recent_lines.remove(0);
+            }
+            job.recent_lines.push(ev.line.clone());
+        }
+    }
+}
 
 fn ensure_policykit_available() -> Result<(), String> {
     let service = "/usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service";
@@ -163,6 +205,10 @@ pub struct OfflineUpdateProgress {
 pub struct OfflineUpdateStatus {
     pub prepared: bool,
     pub state_summary: String,
+    pub running: bool,
+    pub progress: Option<OfflineUpdateProgress>,
+    pub recent_lines: Vec<String>,
+    pub last_error: Option<String>,
 }
 
 pub fn strip_ansi_and_controls(raw: &str) -> String {
@@ -301,13 +347,21 @@ impl ProgressTracker {
             self.phase = "downloading".to_string();
             self.label = "Güncelleme paketleri indiriliyor...".to_string();
             target_pct = target_pct.max(20);
-        } else if lower.contains("running transaction test")
+        } else if lower.contains("testing offline transaction")
+            || lower.contains("running transaction test")
             || lower.contains("işlem sınaması")
             || lower.contains("transaction test succeeded")
         {
             self.phase = "verifying".to_string();
-            self.label = "Paket bütünlüğü ve işlem sınaması doğrulanıyor...".to_string();
-            target_pct = target_pct.max(92);
+            self.label = "Çevrimdışı işlem doğrulanıyor...".to_string();
+            target_pct = target_pct.max(95);
+        } else if lower.contains("verifying packages")
+            || lower.contains("paketler doğrulanıyor")
+            || lower.contains("importing openpgp")
+        {
+            self.phase = "verifying".to_string();
+            self.label = "Paket imzaları ve bütünlüğü doğrulanıyor...".to_string();
+            target_pct = target_pct.max(93);
         } else if lower.contains("transaction summary")
             || lower.contains("işlem özeti")
             || lower.contains("installing:")
@@ -324,13 +378,14 @@ impl ProgressTracker {
                 target_pct = target_pct.max(94);
             }
         } else if lower.contains("transaction stored to be performed offline")
+            || lower.contains("transaction stored")
             || lower.contains("offline reboot")
             || lower.contains("tamamlandı")
             || lower.contains("complete!")
         {
             self.phase = "verifying".to_string();
             self.label = "Çevrimdışı kurulum kaydı tamamlanıyor...".to_string();
-            target_pct = target_pct.max(97);
+            target_pct = target_pct.max(98);
         }
 
         if let Some((cur, tot)) = extract_bracket_fraction(clean) {
@@ -401,11 +456,18 @@ impl ProgressTracker {
 fn check_offline_update_status_blocking() -> OfflineUpdateStatus {
     let symlink_exists = std::fs::symlink_metadata("/system-update").is_ok();
     let state_path = std::path::Path::new("/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml");
-    let pending_upgrade_path = std::path::Path::new("/var/lib/blazeos-update/pending-system-upgrade-releasever");
-    let pending_upgrade_ver = std::fs::read_to_string(pending_upgrade_path)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let pending_upgrade_ver = [
+        "/var/lib/blazeos/pending-system-upgrade-releasever",
+        "/var/lib/blazeos-update/pending-system-upgrade-releasever",
+    ]
+    .iter()
+    .find_map(|p| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_default();
     let state_content = std::fs::read_to_string(state_path).unwrap_or_default();
     let has_staged_state = state_path.is_file()
         && !state_content.trim().is_empty()
@@ -422,9 +484,24 @@ fn check_offline_update_status_blocking() -> OfflineUpdateStatus {
     } else {
         String::new()
     };
+    let (running, progress, recent_lines, last_error) = active_offline_job()
+        .lock()
+        .map(|job| {
+            (
+                job.running,
+                job.progress.clone(),
+                job.recent_lines.clone(),
+                job.last_error.clone(),
+            )
+        })
+        .unwrap_or((false, None, Vec::new(), None));
     OfflineUpdateStatus {
         prepared,
         state_summary,
+        running,
+        progress,
+        recent_lines,
+        last_error,
     }
 }
 
@@ -523,6 +600,93 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+async fn stream_child_with_progress<F>(
+    mut child: tokio::process::Child,
+    mut on_progress: F,
+) -> Result<(std::process::ExitStatus, Vec<String>, ProgressTracker), String>
+where
+    F: FnMut(&OfflineUpdateProgress, bool),
+{
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let out_task = child.stdout.take().map(|s| tokio::spawn(pump_stream(s, tx.clone())));
+    let err_task = child.stderr.take().map(|s| tokio::spawn(pump_stream(s, tx.clone())));
+    drop(tx);
+
+    let mut tracker = ProgressTracker::default();
+    let mut logs: Vec<String> = Vec::new();
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let mut last_emitted_phase = String::new();
+    let mut last_emitted_pct: u8 = 0;
+
+    let mut handle_raw_line = |raw_line: String, force_emit: bool| {
+        let clean = strip_ansi_and_controls(&raw_line);
+        if clean.is_empty() {
+            return;
+        }
+        let is_new_line = logs.last().map(|s| s.as_str()) != Some(clean.as_str());
+        if is_new_line {
+            if logs.len() >= 2500 {
+                logs.remove(0);
+            }
+            logs.push(clean.clone());
+        }
+        if let Some(ev) = tracker.process_line(&clean) {
+            let phase_changed = ev.phase != last_emitted_phase;
+            let pct_changed = ev.percent != last_emitted_pct;
+            let interval_elapsed = last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL;
+            let should_emit = force_emit || phase_changed || pct_changed || interval_elapsed;
+            on_progress(&ev, should_emit);
+            if should_emit {
+                last_emit = Instant::now();
+                last_emitted_phase = ev.phase.clone();
+                last_emitted_pct = ev.percent;
+            }
+        }
+    };
+
+    let status = {
+        let mut wait_fut = std::pin::pin!(child.wait());
+        loop {
+            tokio::select! {
+                biased;
+                maybe_line = rx.recv() => {
+                    match maybe_line {
+                        Some(raw_line) => handle_raw_line(raw_line, false),
+                        None => {
+                            break wait_fut
+                                .await
+                                .map_err(|e| format!("Güncelleme işlemi beklenemedi: {e}"))?;
+                        }
+                    }
+                }
+                wait_res = &mut wait_fut => {
+                    let st = wait_res
+                        .map_err(|e| format!("Güncelleme işlemi beklenemedi: {e}"))?;
+                    // Child already exited. Drain any remaining buffered lines briefly,
+                    // then abort pipe readers so orphan background daemons (gpg-agent/keyboxd)
+                    // that inherited stdout/stderr FDs can never freeze completion at 94%.
+                    let drain_deadline = tokio::time::Instant::now() + POST_EXIT_DRAIN_WINDOW;
+                    while let Ok(Some(raw_line)) =
+                        tokio::time::timeout_at(drain_deadline, rx.recv()).await
+                    {
+                        handle_raw_line(raw_line, true);
+                    }
+                    break st;
+                }
+            }
+        }
+    };
+
+    if let Some(t) = out_task {
+        t.abort();
+    }
+    if let Some(t) = err_task {
+        t.abort();
+    }
+
+    Ok((status, logs, tracker))
+}
+
 async fn run_blazeos_update_stream(
     app: tauri::AppHandle,
     helper_args: Vec<String>,
@@ -540,6 +704,19 @@ async fn run_blazeos_update_stream(
         .await
         .map_err(|e| e.to_string())??;
 
+    {
+        let mut job = active_offline_job()
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if job.running {
+            return Err("Çevrimdışı güncelleme hazırlığı zaten sürüyor.".to_string());
+        }
+        job.running = true;
+        job.recent_lines.clear();
+        job.last_error = None;
+    }
+    let _guard = OfflineJobGuard;
+
     let initial = OfflineUpdateProgress {
         phase: "starting".to_string(),
         label: start_label.to_string(),
@@ -551,6 +728,7 @@ async fn run_blazeos_update_stream(
         done: false,
         error: None,
     };
+    record_job_progress(&initial, true);
     let _ = app.emit("offline-update-progress", &initial);
 
     let mut cmd = tokio::process::Command::new("pkexec");
@@ -558,47 +736,20 @@ async fn run_blazeos_update_stream(
     for arg in &helper_args {
         cmd.arg(arg);
     }
-    let mut child = cmd
+    let child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Yetkilendirme penceresi başlatılamadı: {e}"))?;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let out_task = child.stdout.take().map(|s| tokio::spawn(pump_stream(s, tx.clone())));
-    let err_task = child.stderr.take().map(|s| tokio::spawn(pump_stream(s, tx.clone())));
-    drop(tx);
-
-    let mut tracker = ProgressTracker::default();
-    let mut logs: Vec<String> = Vec::new();
-    while let Some(raw_line) = rx.recv().await {
-        let clean = strip_ansi_and_controls(&raw_line);
-        if clean.is_empty() {
-            continue;
+    let (status, mut logs, tracker) = stream_child_with_progress(child, |ev, should_emit| {
+        record_job_progress(ev, true);
+        if should_emit {
+            let _ = app.emit("offline-update-progress", ev);
         }
-        if logs.last().map(|s| s.as_str()) != Some(clean.as_str()) {
-            if logs.len() >= 2500 {
-                logs.remove(0);
-            }
-            logs.push(clean.clone());
-        }
-        if let Some(ev) = tracker.process_line(&clean) {
-            let _ = app.emit("offline-update-progress", &ev);
-        }
-    }
-
-    if let Some(t) = out_task {
-        let _ = t.await;
-    }
-    if let Some(t) = err_task {
-        let _ = t.await;
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Güncelleme işlemi beklenemedi: {e}"))?;
+    })
+    .await?;
 
     if !status.success() {
         let tail = logs
@@ -627,6 +778,11 @@ async fn run_blazeos_update_stream(
             done: true,
             error: Some(err_msg.clone()),
         };
+        if let Ok(mut job) = active_offline_job().lock() {
+            job.running = false;
+            job.progress = Some(fail_ev.clone());
+            job.last_error = Some(err_msg.clone());
+        }
         let _ = app.emit("offline-update-progress", &fail_ev);
         return Err(err_msg);
     }
@@ -645,6 +801,11 @@ async fn run_blazeos_update_stream(
         done: true,
         error: None,
     };
+    if let Ok(mut job) = active_offline_job().lock() {
+        job.running = false;
+        job.progress = Some(ready_ev.clone());
+        job.last_error = None;
+    }
     let _ = app.emit("offline-update-progress", &ready_ev);
     Ok(logs)
 }
@@ -841,13 +1002,16 @@ pub fn get_storage_details_blocking() -> Result<RealStorageDetails, String> {
         .unwrap_or_else(|_| "Kök dosya sistemi".to_string());
 
     let home = std::env::var("HOME").map_err(|_| "HOME dizini bulunamadı".to_string())?;
-    let pkg_cache_gb = if std::path::Path::new("/var/cache/pacman/pkg").exists() {
-        get_dir_size_gb("/var/cache/pacman/pkg")
+    let pkg_cache_path = if std::path::Path::new("/var/cache/pacman/pkg").exists() {
+        "/var/cache/pacman/pkg"
     } else if std::path::Path::new("/var/cache/apt/archives").exists() {
-        get_dir_size_gb("/var/cache/apt/archives")
+        "/var/cache/apt/archives"
+    } else if std::path::Path::new("/var/cache/libdnf5").exists() {
+        "/var/cache/libdnf5"
     } else {
-        get_dir_size_gb("/var/cache/dnf")
+        "/var/cache/dnf"
     };
+    let pkg_cache_gb = get_dir_size_gb(pkg_cache_path);
 
     let journal_gb = get_dir_size_gb("/var/log/journal");
     let thumbnails_path = format!("{}/.cache/thumbnails", home);
@@ -874,7 +1038,7 @@ pub fn get_storage_details_blocking() -> Result<RealStorageDetails, String> {
             size_gb: pkg_cache_gb,
             count: 0,
             description: "İndirilmiş ancak kurulmuş eski paket arşivleri".to_string(),
-            path: "/var/cache/pacman/pkg".to_string(),
+            path: pkg_cache_path.to_string(),
             color: "#EC4899".to_string(),
             safe: true,
         },
@@ -968,8 +1132,49 @@ mod tests {
         assert_eq!(p1.total, 200);
         assert!(p1.percent >= 50 && p1.percent < 97);
 
-        let p_sum = tracker.process_line("[200/200] İşlem özeti:").unwrap();
-        assert!(p_sum.percent >= p1.percent && p_sum.percent <= 99);
+        let p_test = tracker.process_line("Testing offline transaction").unwrap();
+        assert_eq!(p_test.phase, "verifying");
+        assert!(p_test.percent >= 95);
+
+        let p_done = tracker
+            .process_line("Transaction stored to be performed offline.")
+            .unwrap();
+        assert!(p_done.percent >= 98);
+    }
+
+    #[tokio::test]
+    async fn stream_child_exits_promptly_even_if_grandchild_inherits_pipe_fds() {
+        // Reproduces gpg-agent/keyboxd inheriting pkexec stdout/stderr pipe FDs after dnf5 exits.
+        let child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "echo '[1/2] pkg-a.fc45'; sleep 15 & echo 'Testing offline transaction'; echo 'Transaction stored to be performed offline.'",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn test shell");
+
+        let start = Instant::now();
+        let mut emitted = 0usize;
+        let (status, logs, tracker) = stream_child_with_progress(child, |_ev, should_emit| {
+            if should_emit {
+                emitted += 1;
+            }
+        })
+        .await
+        .expect("stream must complete without hanging");
+
+        assert!(status.success());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stream hung on inherited pipe FD for {:?}",
+            start.elapsed()
+        );
+        assert!(emitted >= 1);
+        assert!(logs.iter().any(|l| l.contains("Testing offline transaction")));
+        assert!(tracker.percent >= 95);
     }
 
     #[test]

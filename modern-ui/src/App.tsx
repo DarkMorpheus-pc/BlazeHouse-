@@ -18,8 +18,6 @@ import { PowerBatteryView } from './views/PowerBatteryView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { fetchLiveTelemetry, fetchSystemHardware, fetchZramStatus, preloadSystemData } from './services/tauriBridge';
 
-import { motion, AnimatePresence } from 'motion/react';
-
 const AppContent: React.FC = () => {
   const { colors, isDark, distro } = useTheme();
   const [activeTab, setActiveTab] = useState<NavTabId>('home');

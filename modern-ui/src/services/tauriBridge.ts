@@ -168,12 +168,46 @@ export const applyZramConfigToSystem = async (
 };
 
 // System Updates
-export const fetchSystemUpdates = (distro: DistroBase, force = false): Promise<PackageUpdate[]> => {
+const updatesResolved = new Map<DistroBase, PackageUpdate[]>();
+
+export const getCachedSystemUpdates = (distro: DistroBase): PackageUpdate[] | null => {
+  return updatesResolved.get(distro) ?? null;
+};
+
+export const fetchSystemUpdates = (
+  distro: DistroBase,
+  force = false,
+  cacheOnly = false
+): Promise<PackageUpdate[]> => {
+  if (cacheOnly) {
+    const resolved = updatesResolved.get(distro);
+    if (resolved) return Promise.resolve(resolved);
+    return (async () => {
+      const invoke = await getTauriInvoke();
+      if (invoke) {
+        return (await invoke<PackageUpdate[]>('check_system_updates', {
+          distro,
+          force: false,
+          cacheOnly: true,
+        })) || [];
+      }
+      throw new Error('Paket sorgusu masaüstü uygulamasında kullanılabilir.');
+    })();
+  }
   if (!force && updatesCache.has(distro)) return updatesCache.get(distro)!;
   const request = (async () => {
     try {
       const invoke = await getTauriInvoke();
-      if (invoke) return (await invoke<PackageUpdate[]>('check_system_updates', { distro, force })) || [];
+      if (invoke) {
+        const list =
+          (await invoke<PackageUpdate[]>('check_system_updates', {
+            distro,
+            force,
+            cacheOnly: false,
+          })) || [];
+        updatesResolved.set(distro, list);
+        return list;
+      }
     } catch (err) {
       updatesCache.delete(distro);
       throw err;
@@ -227,15 +261,16 @@ export const preloadSystemData = async (distro: DistroBase, force = false): Prom
     zramCache = null;
     storageCache = null;
     updatesCache.clear();
+    updatesResolved.clear();
   }
   const tasks: Promise<unknown>[] = [
     fetchSystemHardware(distro, force),
     fetchLiveTelemetry(force),
     fetchZramStatus(force),
-    fetchStorageDetails(force),
   ];
   if (force) {
-    tasks.push(fetchSystemUpdates(distro, force));
+    tasks.push(fetchStorageDetails(true));
+    tasks.push(fetchSystemUpdates(distro, true));
   }
   await Promise.allSettled(tasks);
 };
@@ -269,6 +304,10 @@ export interface OfflineUpdateProgress {
 export interface OfflineUpdateStatus {
   prepared: boolean;
   stateSummary: string;
+  running?: boolean;
+  progress?: OfflineUpdateProgress | null;
+  recentLines?: string[];
+  lastError?: string | null;
 }
 
 export const subscribeOfflineUpdateProgress = async (
@@ -282,10 +321,26 @@ export const subscribeOfflineUpdateProgress = async (
 };
 
 export const getOfflineUpdateStatus = async (): Promise<OfflineUpdateStatus> => {
-  if (!isTauri()) return { prepared: false, stateSummary: '' };
+  if (!isTauri()) {
+    return {
+      prepared: false,
+      stateSummary: '',
+      running: false,
+      progress: null,
+      recentLines: [],
+      lastError: null,
+    };
+  }
   const invoke = await getTauriInvoke();
   if (invoke) return await invoke<OfflineUpdateStatus>('get_offline_update_status');
-  return { prepared: false, stateSummary: '' };
+  return {
+    prepared: false,
+    stateSummary: '',
+    running: false,
+    progress: null,
+    recentLines: [],
+    lastError: null,
+  };
 };
 
 export const prepareOfflineUpdate = async (): Promise<string[]> => {
@@ -306,10 +361,10 @@ export const cancelOfflineUpdate = async (): Promise<string[]> => {
   return desktopOnly();
 };
 
-export const getUpdateChannel = async (distro: DistroBase): Promise<UpdateChannelInfo> => {
+export const getUpdateChannel = async (distro: DistroBase, force = false): Promise<UpdateChannelInfo> => {
   if (isTauri()) {
     const invoke = await getTauriInvoke();
-    if (invoke) return await invoke<UpdateChannelInfo>('get_update_channel', { distro });
+    if (invoke) return await invoke<UpdateChannelInfo>('get_update_channel', { distro, force });
   }
   return {
     distroFamily: distro === 'fedora' ? 'solar-evolution' : 'universe',

@@ -1,7 +1,20 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(60);
+const BLAZE_REPO_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const DNF_CHECK_TIMEOUT: Duration = Duration::from_secs(35);
+const DNF_FORCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(50);
+const DNF_CACHEONLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+static CHANNEL_CACHE: OnceLock<Mutex<HashMap<String, (Instant, UpdateChannelInfo)>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,29 +247,239 @@ pub fn apply_remote_channel_json(info: &mut UpdateChannelInfo, raw_json: &str) -
     Ok(())
 }
 
-pub fn get_update_channel_blocking(distro: String) -> UpdateChannelInfo {
+#[derive(Debug)]
+enum CommandRunError {
+    Spawn(String),
+    TimedOut,
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, CommandRunError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CommandRunError::Spawn(format!("{program}: {e}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(CommandRunError::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(CommandRunError::Spawn(format!("{program}: {e}")));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RpmSeg<'a> {
+    Tilde,
+    Caret,
+    Alpha(&'a str),
+    Digit(&'a str),
+}
+
+fn split_rpm_segments(s: &str) -> Vec<RpmSeg<'_>> {
+    let bytes = s.as_bytes();
+    let mut segs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'~' {
+            segs.push(RpmSeg::Tilde);
+            i += 1;
+        } else if b == b'^' {
+            segs.push(RpmSeg::Caret);
+            i += 1;
+        } else if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let trimmed = s[start..i].trim_start_matches('0');
+            segs.push(RpmSeg::Digit(if trimmed.is_empty() { "0" } else { trimmed }));
+        } else if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            segs.push(RpmSeg::Alpha(&s[start..i]));
+        } else {
+            i += 1;
+        }
+    }
+    segs
+}
+
+fn seg_rank(seg: &RpmSeg<'_>) -> i8 {
+    match seg {
+        RpmSeg::Tilde => -1,
+        RpmSeg::Caret => 0,
+        RpmSeg::Alpha(_) => 1,
+        RpmSeg::Digit(_) => 2,
+    }
+}
+
+fn compare_rpm_part(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let sa = split_rpm_segments(a);
+    let sb = split_rpm_segments(b);
+    for (xa, xb) in sa.iter().zip(sb.iter()) {
+        let ord = seg_rank(xa).cmp(&seg_rank(xb));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        match (xa, xb) {
+            (RpmSeg::Digit(da), RpmSeg::Digit(db)) => {
+                let len_ord = da.len().cmp(&db.len());
+                if len_ord != Ordering::Equal {
+                    return len_ord;
+                }
+                let lex = da.cmp(db);
+                if lex != Ordering::Equal {
+                    return lex;
+                }
+            }
+            (RpmSeg::Alpha(aa), RpmSeg::Alpha(ab)) => {
+                let lex = aa.cmp(ab);
+                if lex != Ordering::Equal {
+                    return lex;
+                }
+            }
+            _ => {}
+        }
+    }
+    if sa.len() == sb.len() {
+        return Ordering::Equal;
+    }
+    if sa.len() < sb.len() {
+        if matches!(sb[sa.len()], RpmSeg::Tilde) {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    } else if matches!(sa[sb.len()], RpmSeg::Tilde) {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
+fn split_rpm_evr(raw: &str) -> (u64, &str, &str) {
+    let trimmed = raw.trim();
+    let (epoch, rest) = if let Some((e, r)) = trimmed.split_once(':') {
+        if !e.is_empty() && e.chars().all(|c| c.is_ascii_digit()) {
+            (e.parse::<u64>().unwrap_or(0), r)
+        } else {
+            (0, trimmed)
+        }
+    } else {
+        (0, trimmed)
+    };
+    let (ver, rel) = rest.rsplit_once('-').unwrap_or((rest, ""));
+    (epoch, ver, rel)
+}
+
+pub fn compare_rpm_evr(left: &str, right: &str) -> Ordering {
+    let (e1, v1, r1) = split_rpm_evr(left);
+    let (e2, v2, r2) = split_rpm_evr(right);
+    e1.cmp(&e2)
+        .then_with(|| compare_rpm_part(v1, v2))
+        .then_with(|| compare_rpm_part(r1, r2))
+}
+
+pub fn get_update_channel_blocking(distro: String, force: bool) -> UpdateChannelInfo {
+    if !force {
+        if let Some(cache) = CHANNEL_CACHE.get() {
+            if let Ok(guard) = cache.lock() {
+                if let Some((fetched_at, cached)) = guard.get(&distro) {
+                    if cached.online_reachable && fetched_at.elapsed() < CHANNEL_CACHE_TTL {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+    }
+
     let channel_conf = fs::read_to_string("/etc/blazeos/update-channel.conf").ok();
     let os_release = fs::read_to_string("/etc/os-release").ok();
     let mut info = build_default_channel_info(channel_conf.as_deref(), os_release.as_deref(), &distro);
 
     if info.channel_url.starts_with("https://") {
-        let out = Command::new("curl")
-            .args([
+        let out = run_command_with_timeout(
+            "curl",
+            &[
                 "-fsSL",
+                "--connect-timeout",
+                "4",
                 "--max-time",
-                "8",
+                "6",
                 "-A",
                 "BlazeHouse/5.1",
                 &info.channel_url,
-            ])
-            .env("LC_ALL", "C")
-            .output();
+            ],
+            Duration::from_secs(8),
+        );
         match out {
             Ok(res) if res.status.success() => {
                 let body = String::from_utf8_lossy(&res.stdout);
                 if let Err(err) = apply_remote_channel_json(&mut info, &body) {
                     info.online_reachable = false;
                     info.error = Some(err);
+                } else {
+                    let cache = CHANNEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.insert(distro, (Instant::now(), info.clone()));
+                    }
                 }
             }
             Ok(res) => {
@@ -268,7 +491,11 @@ pub fn get_update_channel_blocking(distro: String) -> UpdateChannelInfo {
                     msg
                 });
             }
-            Err(e) => {
+            Err(CommandRunError::TimedOut) => {
+                info.online_reachable = false;
+                info.error = Some("Kanal bağlantısı zaman aşımına uğradı".to_string());
+            }
+            Err(CommandRunError::Spawn(e)) => {
                 info.online_reachable = false;
                 info.error = Some(format!("curl çalıştırılamadı: {e}"));
             }
@@ -279,8 +506,12 @@ pub fn get_update_channel_blocking(distro: String) -> UpdateChannelInfo {
 }
 
 #[tauri::command]
-pub async fn get_update_channel(distro: String) -> Result<UpdateChannelInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || get_update_channel_blocking(distro))
+pub async fn get_update_channel(
+    distro: String,
+    force: Option<bool>,
+) -> Result<UpdateChannelInfo, String> {
+    let do_force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || get_update_channel_blocking(distro, do_force))
         .await
         .map_err(|e| e.to_string())
 }
@@ -298,84 +529,90 @@ fn package(name: &str, old: &str, new: &str, source: &str) -> PackageUpdate {
         changelog: vec![],
     }
 }
-pub fn build_fedora_check_upgrade_args(force_refresh: bool) -> Vec<&'static str> {
+
+pub fn build_fedora_check_upgrade_args(force_refresh: bool, cache_only: bool) -> Vec<&'static str> {
     // --assumeyes on check-upgrade never installs packages; it only accepts local
     // gpgkey=file:///etc/pki/rpm-gpg/... imports into ~/.cache/libdnf5 so
     // repo_gpgcheck=1 does not fail on non-interactive stdin and silently skip [blaze].
-    let mut args = vec!["check-upgrade", "--quiet", "--assumeyes"];
-    if force_refresh {
+    // --skip-file-locks ensures BlazeHouse never blocks concurrent `sudo dnf update` runs.
+    // Bounded timeout/retries prevent dead Fedora mirrors or VM NAT from hanging for minutes.
+    let mut args = vec![
+        "check-upgrade",
+        "--quiet",
+        "--assumeyes",
+        "--skip-file-locks",
+        "--setopt=timeout=12",
+        "--setopt=retries=2",
+    ];
+    if cache_only {
+        args.push("--cacheonly");
+    } else if force_refresh {
         args.push("--refresh");
     }
     args
 }
 
+pub fn build_fedora_blaze_refresh_args() -> Vec<&'static str> {
+    vec![
+        "makecache",
+        "--repo=blaze",
+        "--refresh",
+        "--quiet",
+        "--assumeyes",
+        "--skip-file-locks",
+        "--setopt=timeout=10",
+        "--setopt=retries=2",
+    ]
+}
+
+fn is_safe_pkg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
+
 fn blaze_channel_has_unseen_updates() -> bool {
-    let channel_conf = fs::read_to_string("/etc/blazeos/update-channel.conf").ok();
-    let os_release = fs::read_to_string("/etc/os-release").ok();
-    let info = build_default_channel_info(channel_conf.as_deref(), os_release.as_deref(), "fedora");
-    if !info.channel_url.starts_with("https://") {
+    let info = get_update_channel_blocking("fedora".to_string(), false);
+    if !info.online_reachable || info.remote_packages.is_empty() {
         return false;
     }
-    let Ok(out) = Command::new("curl")
-        .args(["-fsSL", "--max-time", "5", "-A", "BlazeHouse/5.1", &info.channel_url])
-        .env("LC_ALL", "C")
-        .output()
-    else {
+    let pkg_names: Vec<&str> = info
+        .remote_packages
+        .keys()
+        .map(String::as_str)
+        .filter(|name| is_safe_pkg_name(name))
+        .collect();
+    if pkg_names.is_empty() {
+        return false;
+    }
+    let mut args = vec!["-q", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"];
+    args.extend(pkg_names.iter().copied());
+    let Ok(rpm_out) = run_command_with_timeout("rpm", &args, Duration::from_secs(6)) else {
         return false;
     };
-    if !out.status.success() {
-        return false;
-    }
-    let mut parsed = info;
-    if apply_remote_channel_json(&mut parsed, &String::from_utf8_lossy(&out.stdout)).is_err() {
-        return false;
-    }
-    for (pkg, remote_vr) in &parsed.remote_packages {
-        if let Ok(rpm_out) = Command::new("rpm")
-            .args(["-q", "--qf", "%{VERSION}-%{RELEASE}", pkg])
-            .env("LC_ALL", "C")
-            .output()
-        {
-            if rpm_out.status.success() {
-                let installed_vr = String::from_utf8_lossy(&rpm_out.stdout).trim().to_string();
-                if !installed_vr.is_empty() && installed_vr != *remote_vr {
-                    return true;
-                }
+    let text = String::from_utf8_lossy(&rpm_out.stdout);
+    for line in text.lines() {
+        let Some((name, installed_vr)) = line.split_once('\t') else {
+            continue;
+        };
+        if line.contains("is not installed") {
+            continue;
+        }
+        let installed_vr = installed_vr.trim();
+        if installed_vr.is_empty() {
+            continue;
+        }
+        if let Some(remote_vr) = info.remote_packages.get(name.trim()) {
+            if compare_rpm_evr(installed_vr, remote_vr) == Ordering::Less {
+                return true;
             }
         }
     }
     false
 }
 
-pub fn check_system_updates_blocking(distro: String, force: bool) -> Result<Vec<PackageUpdate>, String> {
-    let (program, args, source, accepted) = match distro.as_str() {
-        "arch" => ("pacman", vec!["-Qu"], "pacman", vec![0, 1]),
-        "fedora" => {
-            let need_refresh = force || blaze_channel_has_unseen_updates();
-            (
-                "dnf5",
-                build_fedora_check_upgrade_args(need_refresh),
-                "dnf",
-                vec![0, 100],
-            )
-        }
-        "debian" => ("apt", vec!["list", "--upgradable"], "apt", vec![0]),
-        _ => return Err("Desteklenmeyen paket yöneticisi".into()),
-    };
-    let output = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if !accepted.contains(&output.status.code().unwrap_or(-1))
-        || (output.status.code() == Some(1) && !output.stderr.is_empty())
-    {
-        return Err(format!(
-            "{program}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+fn parse_update_lines(source: &str, text: &str) -> Vec<PackageUpdate> {
     let mut result = vec![];
     for line in text.lines() {
         let parts: Vec<_> = line.split_whitespace().collect();
@@ -400,18 +637,112 @@ pub fn check_system_updates_blocking(distro: String, force: bool) -> Result<Vec<
             result.push(package(name, old, parts[1], source));
         }
     }
-    Ok(result)
+    result
+}
+
+pub fn check_system_updates_blocking(
+    distro: String,
+    force: bool,
+    cache_only: bool,
+) -> Result<Vec<PackageUpdate>, String> {
+    if distro == "fedora" {
+        if cache_only {
+            let args = build_fedora_check_upgrade_args(false, true);
+            let output = run_command_with_timeout("dnf5", &args, DNF_CACHEONLY_TIMEOUT)
+                .map_err(|e| match e {
+                    CommandRunError::TimedOut => "Yerel paket önbelleği sorgusu zaman aşımına uğradı.".to_string(),
+                    CommandRunError::Spawn(msg) => msg,
+                })?;
+            let code = output.status.code().unwrap_or(-1);
+            if matches!(code, 0 | 100) {
+                return Ok(parse_update_lines("dnf", &String::from_utf8_lossy(&output.stdout)));
+            }
+            return Err("Yerel DNF5 önbelleği henüz oluşturulmadı.".to_string());
+        }
+
+        // Refresh only the tiny [blaze] repository metadata when channel.json
+        // advertises a genuinely newer EVR, avoiding 50-80 MiB global Fedora
+        // metadata redownloads unless the user explicitly clicked Refresh.
+        if !force && blaze_channel_has_unseen_updates() {
+            let blaze_args = build_fedora_blaze_refresh_args();
+            let _ = run_command_with_timeout("dnf5", &blaze_args, BLAZE_REPO_REFRESH_TIMEOUT);
+        }
+
+        let args = build_fedora_check_upgrade_args(force, false);
+        let timeout = if force {
+            DNF_FORCE_REFRESH_TIMEOUT
+        } else {
+            DNF_CHECK_TIMEOUT
+        };
+
+        let output = match run_command_with_timeout("dnf5", &args, timeout) {
+            Ok(out) => out,
+            Err(CommandRunError::TimedOut) => {
+                if !force {
+                    let cached_args = build_fedora_check_upgrade_args(false, true);
+                    if let Ok(cached_out) =
+                        run_command_with_timeout("dnf5", &cached_args, DNF_CACHEONLY_TIMEOUT)
+                    {
+                        if matches!(cached_out.status.code(), Some(0 | 100)) {
+                            return Ok(parse_update_lines(
+                                "dnf",
+                                &String::from_utf8_lossy(&cached_out.stdout),
+                            ));
+                        }
+                    }
+                }
+                return Err(
+                    "Depo denetimi zaman aşımına uğradı. Ağ bağlantınızı kontrol edip Yenile'ye basın."
+                        .to_string(),
+                );
+            }
+            Err(CommandRunError::Spawn(msg)) => return Err(msg),
+        };
+
+        let code = output.status.code().unwrap_or(-1);
+        if !matches!(code, 0 | 100) {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("dnf5: {stderr}"));
+        }
+        return Ok(parse_update_lines("dnf", &String::from_utf8_lossy(&output.stdout)));
+    }
+
+    let (program, args, source, accepted) = match distro.as_str() {
+        "arch" => ("pacman", vec!["-Qu"], "pacman", vec![0, 1]),
+        "debian" => ("apt", vec!["list", "--upgradable"], "apt", vec![0]),
+        _ => return Err("Desteklenmeyen paket yöneticisi".into()),
+    };
+    let output = run_command_with_timeout(program, &args, DNF_CHECK_TIMEOUT).map_err(|e| match e {
+        CommandRunError::TimedOut => format!("{program}: depo sorgusu zaman aşımına uğradı"),
+        CommandRunError::Spawn(msg) => msg,
+    })?;
+    if !accepted.contains(&output.status.code().unwrap_or(-1))
+        || (output.status.code() == Some(1) && !output.stderr.is_empty())
+    {
+        return Err(format!(
+            "{program}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(parse_update_lines(
+        source,
+        &String::from_utf8_lossy(&output.stdout),
+    ))
 }
 
 #[tauri::command]
 pub async fn check_system_updates(
     distro: String,
     force: Option<bool>,
+    cache_only: Option<bool>,
 ) -> Result<Vec<PackageUpdate>, String> {
     let do_force = force.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || check_system_updates_blocking(distro, do_force))
-        .await
-        .map_err(|e| e.to_string())?
+    let do_cache_only = cache_only.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        check_system_updates_blocking(distro, do_force, do_cache_only)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -465,14 +796,47 @@ mod tests {
     }
 
     #[test]
-    fn fedora_check_upgrade_always_passes_assumeyes_and_supports_force_refresh() {
-        let normal = build_fedora_check_upgrade_args(false);
+    fn fedora_check_upgrade_uses_skip_file_locks_timeouts_and_modes() {
+        let normal = build_fedora_check_upgrade_args(false, false);
         assert!(normal.contains(&"check-upgrade"));
         assert!(normal.contains(&"--assumeyes"));
+        assert!(normal.contains(&"--skip-file-locks"));
+        assert!(normal.contains(&"--setopt=timeout=12"));
         assert!(!normal.contains(&"--refresh"));
+        assert!(!normal.contains(&"--cacheonly"));
 
-        let forced = build_fedora_check_upgrade_args(true);
-        assert!(forced.contains(&"--assumeyes"));
+        let forced = build_fedora_check_upgrade_args(true, false);
+        assert!(forced.contains(&"--skip-file-locks"));
         assert!(forced.contains(&"--refresh"));
+        assert!(!forced.contains(&"--cacheonly"));
+
+        let cached = build_fedora_check_upgrade_args(true, true);
+        assert!(cached.contains(&"--skip-file-locks"));
+        assert!(cached.contains(&"--cacheonly"));
+        assert!(!cached.contains(&"--refresh"));
+
+        let blaze_refresh = build_fedora_blaze_refresh_args();
+        assert!(blaze_refresh.contains(&"makecache"));
+        assert!(blaze_refresh.contains(&"--repo=blaze"));
+        assert!(blaze_refresh.contains(&"--skip-file-locks"));
+        assert!(blaze_refresh.contains(&"--refresh"));
+    }
+
+    #[test]
+    fn compares_rpm_evr_correctly() {
+        assert_eq!(compare_rpm_evr("5.05.1-20.fc45", "5.05.1-21.fc45"), Ordering::Less);
+        assert_eq!(compare_rpm_evr("5.05.1-22.fc45", "5.05.1-21.fc45"), Ordering::Greater);
+        assert_eq!(compare_rpm_evr("5.05.1-21.fc45", "5.05.1-21.fc45"), Ordering::Equal);
+        assert_eq!(compare_rpm_evr("2.1.0-3.fc45", "2.1.0-10.fc45"), Ordering::Less);
+        assert_eq!(compare_rpm_evr("1:1.0-1.fc45", "0:9.9-9.fc45"), Ordering::Greater);
+        assert_eq!(compare_rpm_evr("1.0~rc1-1.fc45", "1.0-1.fc45"), Ordering::Less);
+    }
+
+    #[test]
+    fn command_timeout_kills_stalled_subprocess() {
+        let start = Instant::now();
+        let res = run_command_with_timeout("sh", &["-c", "sleep 10"], Duration::from_millis(150));
+        assert!(matches!(res, Err(CommandRunError::TimedOut)));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

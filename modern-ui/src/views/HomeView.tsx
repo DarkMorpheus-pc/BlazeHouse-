@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Cpu, Gauge, HardDrive, RefreshCw, Palette, BatteryCharging, Gamepad2, ChevronRight, Laptop, CheckCircle2 } from 'lucide-react';
 import { NavTabId, ZramConfig } from '../types';
-import { EMPTY_HARDWARE, fetchSystemHardware, fetchZramStatus, fetchStorageDetails, fetchSystemUpdates, isTauri } from '../services/tauriBridge';
+import { EMPTY_HARDWARE, fetchSystemHardware, fetchLiveTelemetry, fetchZramStatus, fetchSystemUpdates, getCachedSystemUpdates, isTauri } from '../services/tauriBridge';
 import { useTheme } from '../context/ThemeContext';
 
 const modules: { id: NavTabId; title: string; subtitle: string; description: string; action: string; icon: React.ElementType; tone: 'primary' | 'secondary' | 'tertiary' }[] = [
@@ -21,21 +21,66 @@ export function HomeView({ onNavigate }: { onNavigate: (id: NavTabId) => void; o
   const desktop = isTauri();
 
   useEffect(() => {
+    let active = true;
+    let idleTimer: number | null = null;
     const load = () => {
-      void fetchSystemHardware(distro).then(setHardware).catch(e => setError(String(e)));
+      const hwPromise = fetchSystemHardware(distro);
+      void hwPromise
+        .then(hw => {
+          if (active) setHardware(hw);
+        })
+        .catch(e => {
+          if (active) setError(String(e));
+        });
       if (!desktop) return;
-      void fetchZramStatus().then(setZram).catch(() => setZram(null));
-      void fetchSystemUpdates(distro).then(data => setUpdates(data.length)).catch(() => setUpdates(null));
-      void fetchStorageDetails().then(data => setFree(data.freeDiskGb)).catch(() => setFree(null));
+      void fetchZramStatus()
+        .then(z => {
+          if (active) setZram(z);
+        })
+        .catch(() => {
+          if (active) setZram(null);
+        });
+      // Instant statvfs free-space readout without running recursive `du -sb` on app launch.
+      void Promise.all([hwPromise, fetchLiveTelemetry()])
+        .then(([hw, tel]) => {
+          if (!active) return;
+          if (hw.diskTotalGiB > 0) {
+            const avail = Math.max(0, Number((hw.diskTotalGiB - tel.diskUsageGiB).toFixed(1)));
+            setFree(avail);
+          }
+        })
+        .catch(() => {
+          if (active) setFree(null);
+        });
+      // Never block startup or lock DNF5 on launch: show cached count if present,
+      // otherwise run a lock-free cache-only probe after initial paint.
+      const cached = getCachedSystemUpdates(distro);
+      if (cached !== null) {
+        setUpdates(cached.length);
+      } else {
+        idleTimer = window.setTimeout(() => {
+          void fetchSystemUpdates(distro, false, true)
+            .then(data => {
+              if (active) setUpdates(data.length);
+            })
+            .catch(() => {
+              // Cache not yet populated; Updates tab will run the live query when opened.
+            });
+        }, 350);
+      }
     };
     load();
     window.addEventListener('blazehouse:data-refreshed', load);
-    return () => window.removeEventListener('blazehouse:data-refreshed', load);
+    return () => {
+      active = false;
+      if (idleTimer !== null) window.clearTimeout(idleTimer);
+      window.removeEventListener('blazehouse:data-refreshed', load);
+    };
   }, [distro, desktop]);
 
   const metadata: Partial<Record<NavTabId, string>> = {
     'system-details': hardware.cpuCores > 0 ? `${hardware.cpuCores} Çekirdek · ${hardware.cpuThreads} İzlek` : 'Masaüstünde okunur',
-    updates: updates === null ? 'Henüz doğrulanmadı' : `${updates} Güncelleme`,
+    updates: updates === null ? 'Denetlemek için açın' : `${updates} Güncelleme`,
     zram: zram ? `${zram.allocatedSizeGiB.toFixed(1)} GiB · ${zram.algorithm}` : 'Masaüstünde okunur',
     storage: free === null ? 'Masaüstünde okunur' : `${free.toFixed(1)} GiB Kullanılabilir`,
   };
