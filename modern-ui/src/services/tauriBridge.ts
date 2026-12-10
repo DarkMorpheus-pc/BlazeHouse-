@@ -369,7 +369,7 @@ export const getUpdateChannel = async (distro: DistroBase, force = false): Promi
   return {
     distroFamily: distro === 'fedora' ? 'solar-evolution' : 'universe',
     productName: distro === 'fedora' ? 'Blaze SolarEvolution' : 'Blaze Universe',
-    productSeries: distro === 'fedora' ? '5.05' : 'Rolling',
+    productSeries: distro === 'fedora' ? '5.06.1' : 'Rolling',
     githubRepo: distro === 'fedora' ? 'DarkMorpheus-pc/Blaze-SolarEvolution' : 'DarkMorpheus-pc/Blaze-Universe-',
     channelUrl:
       distro === 'fedora'

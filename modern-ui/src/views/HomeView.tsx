@@ -85,6 +85,11 @@ export function HomeView({ onNavigate }: { onNavigate: (id: NavTabId) => void; o
     storage: free === null ? 'Masaüstünde okunur' : `${free.toFixed(1)} GiB Kullanılabilir`,
   };
 
+  const heroVersion =
+    desktop && hardware.distroVersion && hardware.distroVersion.trim().length > 0
+      ? hardware.distroVersion.trim()
+      : '5.06.1';
+
   return (
     <div className="view-stack dashboard">
       <section className="dashboard-hero" style={{ backgroundColor: colors.surfaceContainerHigh + 'E6' }}>
@@ -96,7 +101,7 @@ export function HomeView({ onNavigate }: { onNavigate: (id: NavTabId) => void; o
             <span>{desktop ? hardware.distroName : 'Masaüstü arayüz önizlemesi'}</span>
           </div>
           <h1>
-            Blaze SolarEvolution <span className="hero-version" style={{ color: colors.primary }}>5.05</span>
+            Blaze SolarEvolution <span className="hero-version" style={{ color: colors.primary }}>{heroVersion}</span>
           </h1>
           <p className="hero-hardware">
             <span>{desktop ? hardware.cpuName : 'Sistem ve donanım kontrol merkezi'}</span>

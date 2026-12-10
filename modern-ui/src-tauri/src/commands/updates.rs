@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
@@ -141,7 +141,7 @@ pub fn build_default_channel_info(
         UpdateChannelInfo {
             distro_family: "solar-evolution".to_string(),
             product_name: "Blaze SolarEvolution".to_string(),
-            product_series: "5.05".to_string(),
+            product_series: "5.06.1".to_string(),
             github_repo: "DarkMorpheus-pc/Blaze-SolarEvolution".to_string(),
             channel_url: "https://darkmorpheus-pc.github.io/Blaze-SolarEvolution/repo/channel.json".to_string(),
             rpm_repo_url: "https://darkmorpheus-pc.github.io/Blaze-SolarEvolution/repo/".to_string(),
@@ -567,6 +567,7 @@ pub fn build_fedora_blaze_refresh_args() -> Vec<&'static str> {
 
 fn is_safe_pkg_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('-')
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
@@ -586,7 +587,7 @@ fn blaze_channel_has_unseen_updates() -> bool {
     if pkg_names.is_empty() {
         return false;
     }
-    let mut args = vec!["-q", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"];
+    let mut args = vec!["-q", "--qf", "%{NAME}\t%{EVR}\n", "--"];
     args.extend(pkg_names.iter().copied());
     let Ok(rpm_out) = run_command_with_timeout("rpm", &args, Duration::from_secs(6)) else {
         return false;
@@ -612,6 +613,84 @@ fn blaze_channel_has_unseen_updates() -> bool {
     false
 }
 
+fn strip_rpm_arch_suffix(pkg: &str) -> &str {
+    const ARCHES: [&str; 8] = [
+        ".x86_64", ".noarch", ".aarch64", ".i686", ".armv7hl", ".ppc64le", ".s390x", ".riscv64",
+    ];
+    for suffix in ARCHES {
+        if let Some(base) = pkg.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    pkg
+}
+
+fn parse_rpm_installed_map(stdout: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        if line.contains("is not installed") {
+            continue;
+        }
+        let Some((name, evr)) = line.split_once('\t') else {
+            continue;
+        };
+        let n = name.trim();
+        let v = evr.trim();
+        if !n.is_empty() && !v.is_empty() {
+            map.insert(n.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+fn apply_installed_rpm_versions(
+    updates: &mut [PackageUpdate],
+    installed: &HashMap<String, String>,
+    queried_names: &HashSet<String>,
+) {
+    for item in updates.iter_mut() {
+        let base = strip_rpm_arch_suffix(&item.name);
+        if let Some(ver) = installed.get(base).or_else(|| installed.get(&item.name)) {
+            item.current_version = ver.clone();
+        } else if queried_names.contains(base) || queried_names.contains(&item.name) {
+            item.current_version = "Yeni paket".to_string();
+        }
+    }
+}
+
+fn enrich_dnf_installed_versions(updates: &mut [PackageUpdate]) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut names: Vec<String> = updates
+        .iter()
+        .map(|u| strip_rpm_arch_suffix(&u.name).to_string())
+        .filter(|n| is_safe_pkg_name(n))
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return;
+    }
+    let mut installed = HashMap::new();
+    let mut queried_names = HashSet::new();
+    for chunk in names.chunks(120) {
+        let mut args = vec!["-q", "--qf", "%{NAME}\t%{EVR}\n", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        if let Ok(out) = run_command_with_timeout("rpm", &args, Duration::from_secs(6)) {
+            if out.status.success() || !out.stdout.is_empty() {
+                for pkg_name in chunk {
+                    queried_names.insert(pkg_name.clone());
+                }
+                installed.extend(parse_rpm_installed_map(&String::from_utf8_lossy(&out.stdout)));
+            }
+        }
+    }
+    apply_installed_rpm_versions(updates, &installed, &queried_names);
+}
+
 fn parse_update_lines(source: &str, text: &str) -> Vec<PackageUpdate> {
     let mut result = vec![];
     for line in text.lines() {
@@ -622,7 +701,7 @@ fn parse_update_lines(source: &str, text: &str) -> Vec<PackageUpdate> {
         if source == "dnf" && parts.len() >= 3 && parts[0].contains('.') {
             result.push(package(
                 parts[0],
-                "Kurulu sürüm sorgulanmadı",
+                "Bilinmiyor",
                 parts[1],
                 source,
             ));
@@ -655,7 +734,9 @@ pub fn check_system_updates_blocking(
                 })?;
             let code = output.status.code().unwrap_or(-1);
             if matches!(code, 0 | 100) {
-                return Ok(parse_update_lines("dnf", &String::from_utf8_lossy(&output.stdout)));
+                let mut updates = parse_update_lines("dnf", &String::from_utf8_lossy(&output.stdout));
+                enrich_dnf_installed_versions(&mut updates);
+                return Ok(updates);
             }
             return Err("Yerel DNF5 önbelleği henüz oluşturulmadı.".to_string());
         }
@@ -684,10 +765,12 @@ pub fn check_system_updates_blocking(
                         run_command_with_timeout("dnf5", &cached_args, DNF_CACHEONLY_TIMEOUT)
                     {
                         if matches!(cached_out.status.code(), Some(0 | 100)) {
-                            return Ok(parse_update_lines(
+                            let mut updates = parse_update_lines(
                                 "dnf",
                                 &String::from_utf8_lossy(&cached_out.stdout),
-                            ));
+                            );
+                            enrich_dnf_installed_versions(&mut updates);
+                            return Ok(updates);
                         }
                     }
                 }
@@ -704,7 +787,9 @@ pub fn check_system_updates_blocking(
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(format!("dnf5: {stderr}"));
         }
-        return Ok(parse_update_lines("dnf", &String::from_utf8_lossy(&output.stdout)));
+        let mut updates = parse_update_lines("dnf", &String::from_utf8_lossy(&output.stdout));
+        enrich_dnf_installed_versions(&mut updates);
+        return Ok(updates);
     }
 
     let (program, args, source, accepted) = match distro.as_str() {
@@ -838,5 +923,35 @@ mod tests {
         let res = run_command_with_timeout("sh", &["-c", "sleep 10"], Duration::from_millis(150));
         assert!(matches!(res, Err(CommandRunError::TimedOut)));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn enriches_dnf_updates_with_installed_rpm_versions() {
+        // Reject leading-dash option injection tokens
+        assert!(!is_safe_pkg_name("-q"));
+        assert!(!is_safe_pkg_name("--eval"));
+        assert!(!is_safe_pkg_name(""));
+        assert!(is_safe_pkg_name("solarui-config"));
+        assert!(is_safe_pkg_name("libstdc++"));
+
+        let raw = "solarui.x86_64 5.06.1-1.blaze blaze\n\
+                   solarui-config.noarch 1:5.06.1-1.blaze blaze\n\
+                   blaze-newpkg.noarch 1.0.0-1.blaze blaze\n\
+                   chunk2-timeout-pkg.x86_64 2.0-1.fc45 updates\n";
+        let mut updates = parse_update_lines("dnf", raw);
+        let rpm_out = "solarui\t5.05.1-42.blaze\nsolarui-config\t1:5.05.1-31.blaze\npackage blaze-newpkg is not installed\n";
+        let installed = parse_rpm_installed_map(rpm_out);
+        let queried: HashSet<String> = ["solarui", "solarui-config", "blaze-newpkg"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        apply_installed_rpm_versions(&mut updates, &installed, &queried);
+        assert_eq!(updates.len(), 4);
+        assert_eq!(updates[0].current_version, "5.05.1-42.blaze");
+        assert_eq!(updates[0].new_version, "5.06.1-1.blaze");
+        assert_eq!(updates[1].current_version, "1:5.05.1-31.blaze");
+        assert_eq!(updates[2].current_version, "Yeni paket");
+        // Package in a timed-out/unqueried chunk must retain "Bilinmiyor", NOT falsely become "Yeni paket"
+        assert_eq!(updates[3].current_version, "Bilinmiyor");
     }
 }
